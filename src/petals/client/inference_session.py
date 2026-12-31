@@ -101,6 +101,8 @@ class _ServerInferenceSession:
         hypo_ids: torch.LongTensor,
         *,
         step_id: str,
+        n_input_tokens: Optional[int] = None,
+        session_position: Optional[int] = None,
     ) -> torch.Tensor:
         """
         Inference step: send a chunk of input tensors and receive a chunk of outputs
@@ -110,20 +112,28 @@ class _ServerInferenceSession:
         if self.closed:
             raise Exception("Session is closed, cannot perform step")
 
-        n_input_tokens = inputs.shape[1]
+        if n_input_tokens is None:
+            n_input_tokens = inputs.shape[1]
+        if session_position is None:
+            session_position = self._position
+        target_position = session_position + n_input_tokens
+        new_inputs = inputs[:, inputs.shape[1] - n_input_tokens :]
+
         if self.history is None:
-            self.history = inputs
-        elif self.history.shape[1] == self._position:
-            self.history = torch.cat([self.history, inputs[:, -n_input_tokens:]], dim=1)
-        assert self.history.shape[1] == self._position + n_input_tokens, (
+            self.history = inputs if not self.stepped else new_inputs
+        elif self.history.shape[1] == session_position:
+            if not is_dummy(hypo_ids):
+                self.history = self.history[hypo_ids]
+            self.history = torch.cat([self.history, new_inputs], dim=1)
+        assert self.history.shape[1] == target_position, (
             f"Broken input cache: span={self.span} shape={self.history.shape} "
-            f"position={self._position} n_input_tokens={n_input_tokens}"
+            f"position={self._position} session_position={session_position} n_input_tokens={n_input_tokens}"
         )
 
         if not self.stepped:
             inputs = self.history  # Pass full inputs including prefix
         else:
-            inputs = inputs[:, -n_input_tokens:]  # No need to pass prefix further
+            inputs = new_inputs  # No need to pass prefix further
 
         # serialize inputs and put them into the queue
         input_tensors, args_structure = pack_args_kwargs(inputs, prompts, hypo_ids)
@@ -167,7 +177,7 @@ class _ServerInferenceSession:
             outputs[0].shape == inputs.shape
         ), f"output activation shape is different from input shape: {outputs[0].shape} != {inputs.shape}"
 
-        self._position += n_input_tokens
+        self._position = target_position
 
         return outputs[0]
 
@@ -202,8 +212,8 @@ class _ServerInferenceSession:
         if self.stepped:
             await self._inputs_queue.put(runtime_pb2.ExpertRequest())  # empty request will trigger end of session
             try:
-                await anext(self._outputs_stream)
-            except StopAsyncIteration:
+                await asyncio.wait_for(anext(self._outputs_stream), self.config.connect_timeout)
+            except (StopAsyncIteration, asyncio.TimeoutError):
                 pass
 
     def __del__(self):
@@ -248,6 +258,7 @@ class InferenceSession:
 
     def _enter_server_sessions(self, chosen_spans: List[RemoteSpanInfo]) -> List[_ServerInferenceSession]:
         server_sessions = []
+        span = None
         try:
             for span in chosen_spans:
                 span_uids = CHAIN_DELIMITER.join(self._sequence_manager.block_uids[span.start : span.end])
@@ -266,7 +277,12 @@ class InferenceSession:
                 server_sessions.append(session)
                 session.__enter__()
             return server_sessions
-        except:
+        except Exception:
+            if span is not None:
+                self._sequence_manager.on_request_failure(span.peer_id)
+            self._exit_server_sessions(server_sessions)
+            raise
+        except BaseException:
             self._exit_server_sessions(server_sessions)
             raise
 
@@ -330,12 +346,17 @@ class InferenceSession:
                         self._update_sequence(server_idx, block_idx, attempt_no)
 
                     server_session = self._server_sessions[server_idx]
-                    assert server_session.position == self.position, f"{server_session.position} and {self.position}"
+                    if server_session.stepped:
+                        assert server_session.position == self.position, f"{server_session.position} and {self.position}"
+                    else:
+                        assert server_session.position == 0, f"{server_session.position} and 0"
                     inputs = server_session.step(
                         inputs,
                         prompts[server_session.span.start : server_session.span.end],
                         hypo_ids,
                         step_id=step_id,
+                        n_input_tokens=n_input_tokens,
+                        session_position=self.position,
                     )
 
                     server_idx += 1
@@ -357,7 +378,7 @@ class InferenceSession:
                     time.sleep(delay)
 
         self._position += n_input_tokens
-        outputs = inputs[:, -n_input_tokens:]
+        outputs = inputs[:, inputs.shape[1] - n_input_tokens :]
         outputs = outputs.to(device=inputs_device, dtype=inputs_dtype)
         return outputs
 

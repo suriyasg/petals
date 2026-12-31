@@ -379,7 +379,7 @@ class RemoteSequenceManager:
             last_servers = [span.peer_id for span in self.state.sequence_info.spans_containing_block[-1]]
 
         pinged_servers = set(sample_up_to(first_servers, self.config.max_pinged))
-        pinged_servers = set(sample_up_to(middle_servers, self.config.max_pinged))
+        pinged_servers |= set(sample_up_to(middle_servers, self.config.max_pinged))
         pinged_servers |= set(sample_up_to(last_servers, self.config.max_pinged))
         self.ping_aggregator.ping(list(pinged_servers), wait_timeout=self.config.ping_timeout)
 
@@ -396,6 +396,11 @@ class RemoteSequenceManager:
                 info.servers.pop(peer_id, None)
                 if not info.servers:
                     should_update = True
+            self.state.sequence_info.spans_by_priority, self.state.sequence_info.spans_containing_block = (
+                self.state.sequence_info._sort_spans(self.state.sequence_info.block_infos)
+            )
+            if any(not spans for spans in self.state.sequence_info.spans_containing_block):
+                should_update = True
             if should_update:
                 self.ready.clear()
                 self.update(wait=False)

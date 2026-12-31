@@ -30,7 +30,9 @@ from typing import Dict, List, Optional, Tuple
 PEER_MADDR_RE = re.compile(
     r"/ip4/127\.0\.0\.1/tcp/\d+/p2p/[123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]+"
 )
-PEER_ID_RE = re.compile(r"/p2p/([123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]+)")
+SERVER_PEER_ID_RE = re.compile(
+    r"Running a server on .*?/p2p/([123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]+)"
+)
 
 
 @dataclass
@@ -191,8 +193,11 @@ def run_reference_generation(
     ref_model.eval()
     ref_model.to(device)
     with torch.inference_mode():
+        prompt_dev = prompt_ids.to(device)
+        attn_mask = torch.ones_like(prompt_dev)
         out = ref_model.generate(
-            prompt_ids.to(device),
+            prompt_dev,
+            attention_mask=attn_mask,
             max_new_tokens=max_new_tokens,
             do_sample=False,
         )
@@ -310,6 +315,7 @@ def run_scenario(
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    env["TOKENIZERS_PARALLELISM"] = "false"
     env["PETALS_MAX_RETRIES"] = str(args.max_retries)
     env["no_proxy"] = "*"
 
@@ -388,7 +394,7 @@ def run_scenario(
             running_servers.append(RunningServer(spec=spec, port=srv_port, log_path=log_path, log_fh=log_fh, proc=proc))
 
         for srv in running_servers:
-            srv.peer_id = wait_for_regex(srv.log_path, srv.proc, PEER_ID_RE, args.startup_timeout, srv.spec.name)
+            srv.peer_id = wait_for_regex(srv.log_path, srv.proc, SERVER_PEER_ID_RE, args.startup_timeout, srv.spec.name)
             print(f"[*] Server {srv.spec.name} ({srv.spec.start}:{srv.spec.end}) peer_id={srv.peer_id}")
 
         print("[*] Waiting for all servers to advertise ONLINE in DHT...")
